@@ -141,7 +141,7 @@ Passes: 117391, Time: 5.0000164, Avg: 4.25928427e-05, Limit: 1000000, Count: 784
 bformless_fast_sieve_cpp20_wheel30_p19_pack113;117391;5.000016;1;algorithm=wheel,faithful=yes,bits=1
 ```
 
-### Direct comparison vs. Rogier van Dam
+### Direct comparison
 
 `rogiervdam_extend`  
 `██████████░░░░░░░░░░░░░░`

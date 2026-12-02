@@ -153,6 +153,7 @@ bformless_fast_sieve_cpp20_wheel30_p19_pack113;118123;5.000009;1;algorithm=wheel
 
 **Speed improvement:** `+133%` in favor of `bformless_fast_sieve_cpp20_wheel30_p19_pack113`
 
+
 ### Direct C++ comparison
 
 `davepl_array_optimized`  
@@ -165,6 +166,31 @@ bformless_fast_sieve_cpp20_wheel30_p19_pack113;118123;5.000009;1;algorithm=wheel
 `████████████████████████`
 
 **Speed improvement:** `+228.17%` vs. Dave Plummer, `+630.09%` vs. BlackMark.
+
+
+### Direct comparison vs. primesieve 12.18
+
+`primesieve_12_18`  
+`███████████████████████░`
+
+`bformless_fast_sieve_cpp20_wheel30_p19_pack113`  
+`████████████████████████`
+
+**Speed improvement:** `+5.73%` in favor of `bformless_fast_sieve_cpp20_wheel30_p19_pack113`
+
+
+### Memory usage comparison vs. primesieve 12.18
+
+`primesieve_12_18`  
+`████████████████████████` 46.17 MiB
+
+`bformless_fast_sieve_cpp20_wheel30_p19_pack113`  
+`███░░░░░░░░░░░░░░░░░░░░░` 5.51 MiB
+
+**Memory reduction:** `88.07%` in favor of `bformless_fast_sieve_cpp20_wheel30_p19_pack113`
+
+Search interval: 100 million numbers near 10^16, 4 threads, GCC Native + LTO, median peak RSS.
+
 
 ##
 ### 1 trillion number search with 14 threads

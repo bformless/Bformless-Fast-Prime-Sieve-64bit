@@ -1645,7 +1645,9 @@ private:
     [[nodiscard]] SieveResult finish(std::span<const u8> composite) const noexcept {
         SieveResult result = small_prime_result(limit_);
         result.count += count_clear_bits(composite, composite.size());
-        result.last_prime = find_last_prime(composite, composite.size(), 0U);
+        result.last_prime = std::max(
+            result.last_prime,
+            find_last_prime(composite, composite.size(), 0U));
         return result;
     }
 

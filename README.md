@@ -167,7 +167,14 @@ prime_count=37607912018
 last_prime=999999999989
 ```
 
-##
+## Support the Developer and Future Projects
 
-You can buy me a coffee ---> https://paypal.me/Einzoggn
+If you find this software useful, appreciate its performance, or benefit from its commercial use, please consider supporting the developer through a voluntary financial contribution.
+
+Your support helps sustain not only the continued development and maintenance of this project, but also the developer's ongoing research, software development, and future projects.
+
+Every contribution, no matter how small, is appreciated — even a cup of coffee. ---> https://paypal.me/Einzoggn
+
+Financial support is entirely voluntary and does not affect or restrict any rights granted under the AGPL-3.0-only license.
+
 Thank you!

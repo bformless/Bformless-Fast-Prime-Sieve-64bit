@@ -166,7 +166,7 @@ bformless_fast_sieve_cpp20_wheel30_p19_pack113;118123;5.000009;1;algorithm=wheel
 
 **Speed improvement:** `+228.17%` vs. Dave Plummer, `+630.09%` vs. BlackMark.
 
-
+##
 ### 1 trillion number search with 14 threads
 
 ```text

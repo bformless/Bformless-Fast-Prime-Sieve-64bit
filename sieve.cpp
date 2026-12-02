@@ -8,12 +8,12 @@
 //
 // Date: 07-31-2019
 // changed on: 12-02-2026
-// Changes: compact padded masks, cache tiles and bounded parallel factor streaming.
 
 #include "sieve.hpp"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <latch>
 #include <bit>
 #include <chrono>
@@ -226,31 +226,35 @@ static_assert(std::all_of(kGroupMasks.begin(), kGroupMasks.end(),
     [](const GroupMask& mask) constexpr { return mask.period >= kMaskChunkBytes; }));
 constexpr std::size_t kGroupMaskBytes = kGroupMasks.back().offset + kGroupMasks.back().period + kMaskPadding;
 
-// Generates periodic composite masks directly from their factors.
-[[nodiscard]] constexpr auto make_group_patterns() noexcept {
-    std::array<u8, kGroupMaskBytes> patterns{};
-    for (std::size_t i = 0U; i < kGroupMasks.size(); ++i) {
-        const auto group = kGroupMasks[i];
-        for (const u32 prime : kGroupFactors[i]) {
-            if (prime == 0U) { continue; }
-            const u8 pi = kResidueIndex[prime % 30U];
-            for (std::size_t q = 0U; q < kResidues.size(); ++q) {
-                const std::size_t first = static_cast<std::size_t>(prime * kResidues[q] / 30U);
-                for (std::size_t block = first; block < group.period; block += prime) {
-                    auto& byte = patterns[group.offset + block];
-                    byte = static_cast<u8>(byte | kProductMasks[pi][q]);
+// Constructs the complete mask bank directly in its static destination.
+// The immediate constructor cannot execute at runtime and owns no large local array.
+struct GroupPatterns final {
+    std::array<u8, kGroupMaskBytes> bytes{};
+
+    // Generates the padded composite patterns from their exact factor periods.
+    consteval GroupPatterns() noexcept {
+        for (std::size_t i = 0U; i < kGroupMasks.size(); ++i) {
+            const auto& group = kGroupMasks[i];
+            for (const u32 prime : kGroupFactors[i]) {
+                if (prime == 0U) { continue; }
+                const u8 pi = kResidueIndex[prime % 30U];
+                for (std::size_t q = 0U; q < kResidues.size(); ++q) {
+                    const std::size_t first = static_cast<std::size_t>(prime * kResidues[q] / 30U);
+                    for (std::size_t block = first; block < group.period; block += prime) {
+                        auto& byte = bytes[group.offset + block];
+                        byte = static_cast<u8>(byte | kProductMasks[pi][q]);
+                    }
                 }
             }
-        }
-        // Duplicate the prefix to permit whole-word reads across the periodic boundary.
-        for (std::size_t j = 0U; j < kMaskPadding; ++j) {
-            patterns[group.offset + group.period + j] = patterns[group.offset + j];
+            // Duplicate the prefix to permit whole-word reads across the periodic boundary.
+            for (std::size_t j = 0U; j < kMaskPadding; ++j) {
+                bytes[group.offset + group.period + j] = bytes[group.offset + j];
+            }
         }
     }
-    return patterns;
-}
+};
 
-constexpr auto kGroupPatterns = make_group_patterns();
+constexpr GroupPatterns kGroupPatterns{};
 
 // Loads one native word from a byte sequence without alignment or aliasing requirements.
 [[nodiscard]] inline u64 load_mask_word(const u8* bytes) noexcept {
@@ -263,7 +267,7 @@ constexpr auto kGroupPatterns = make_group_patterns();
 template <std::size_t N, bool Initialize>
 void merge_masks(u8* destination, const std::array<const u8*, N>& patterns,
                  const std::size_t count) noexcept {
-    static_assert(N >= 1U && N <= 6U);
+    static_assert(N >= 1U && N <= 8U);
     std::size_t i = 0U;
     for (; count - i >= sizeof(u64); i += sizeof(u64)) {
         u64 word = load_mask_word(patterns[0] + i);
@@ -273,6 +277,8 @@ void merge_masks(u8* destination, const std::array<const u8*, N>& patterns,
         if constexpr (N >= 4U) { word |= load_mask_word(patterns[3] + i); }
         if constexpr (N >= 5U) { word |= load_mask_word(patterns[4] + i); }
         if constexpr (N >= 6U) { word |= load_mask_word(patterns[5] + i); }
+        if constexpr (N >= 7U) { word |= load_mask_word(patterns[6] + i); }
+        if constexpr (N >= 8U) { word |= load_mask_word(patterns[7] + i); }
         std::memcpy(destination + i, &word, sizeof(word));
     }
     for (; i < count; ++i) {
@@ -283,6 +289,8 @@ void merge_masks(u8* destination, const std::array<const u8*, N>& patterns,
         if constexpr (N >= 4U) { value |= patterns[3][i]; }
         if constexpr (N >= 5U) { value |= patterns[4][i]; }
         if constexpr (N >= 6U) { value |= patterns[5][i]; }
+        if constexpr (N >= 7U) { value |= patterns[6][i]; }
+        if constexpr (N >= 8U) { value |= patterns[7][i]; }
         destination[i] = static_cast<u8>(value);
     }
 }
@@ -303,9 +311,9 @@ void project_masks(std::span<u8> composite, const std::size_t block_count,
         phases[0] = static_cast<std::size_t>(first_block % periods[0]);
     }
     for (std::size_t j = 0U; j < N; ++j) {
-        const auto group = kGroupMasks[first_group + j];
+        const auto& group = kGroupMasks[first_group + j];
         const auto index = j + static_cast<std::size_t>(Initialize);
-        patterns[index] = kGroupPatterns.data() + group.offset;
+        patterns[index] = kGroupPatterns.bytes.data() + group.offset;
         periods[index] = group.period;
         phases[index] = static_cast<std::size_t>(first_block % group.period);
     }
@@ -692,7 +700,8 @@ void mark_prime_phase(std::span<u8> composite,
         const u32 remaining = limit - block;
         for (std::size_t i = 0U; i < offsets.size(); ++i) {
             if (offsets[i] >= phase && offsets[i] - phase < remaining) {
-                auto& byte = composite[block + (offsets[i] - phase)];
+                auto& byte = composite[static_cast<std::size_t>(block) +
+                                       (static_cast<std::size_t>(offsets[i]) - phase)];
                 byte = static_cast<u8>(byte | masks[i]);
             }
         }
@@ -717,7 +726,7 @@ void mark_prime_phase(std::span<u8> composite,
     }
     const u32 remaining = limit - block;
     for (std::size_t i = 0U; i < offsets.size() && offsets[i] < remaining; ++i) {
-        auto& byte = composite[block + offsets[i]];
+        auto& byte = composite[static_cast<std::size_t>(block) + offsets[i]];
         byte = static_cast<u8>(byte | masks[i]);
     }
 }
@@ -731,12 +740,14 @@ struct NextMultiplier final {
 // Generates the first reachable wheel residue and its distance.
 [[nodiscard]] constexpr auto make_next_multipliers() noexcept {
     std::array<NextMultiplier, 30> result{};
-    for (unsigned r = 0U; r < result.size(); ++r) {
-        unsigned advance = 0U;
-        while (kResidueIndex[(r + advance) % 30U] == 0xFFU) {
-            ++advance;
+    static_assert(kResidues.back() == 29U);
+    for (std::size_t r = 0U; r < result.size(); ++r) {
+        for (std::size_t i = 0U; i < kResidues.size(); ++i) {
+            if (kResidues[i] >= r) {
+                result[r] = {static_cast<u8>(kResidues[i] - r), static_cast<u8>(i)};
+                break;
+            }
         }
-        result[r] = {static_cast<u8>(advance), kResidueIndex[(r + advance) % 30U]};
     }
     return result;
 }
@@ -841,9 +852,10 @@ void sieve_block_span(std::span<u8> composite,
                       const u64 last_number,
                       const std::vector<u32>& base_primes) noexcept {
     const u64 end_block = first_block + static_cast<u64>(block_count);
-    const u64 max_block_plus_one = ((std::numeric_limits<u64>::max)() / 30U) + 1U;
+    constexpr u64 maximum = (std::numeric_limits<u64>::max)();
+    constexpr u64 max_block_plus_one = maximum / 30U + 1U;
     const u64 natural_high = end_block >= max_block_plus_one
-                                 ? (std::numeric_limits<u64>::max)()
+                                 ? maximum
                                  : end_block * 30U - 1U;
     const u64 high = std::min(last_number, natural_high);
 
@@ -897,31 +909,678 @@ void sieve_block_span(std::span<u8> composite,
     return result;
 }
 
+// Shared runtime mask extension, bounded independently of the searched numeric limit.
+// The original mask bank is referenced, not duplicated. Each new pair uses its true period.
+class ExtraMasks final {
+public:
+    // Selects only factors discovered by the base sieve and amortizes setup over long ranges.
+    explicit ExtraMasks(const std::vector<u32>& factors, const u64 blocks) {
+        constexpr std::size_t extra_budget = 512U * 1024U;
+        constexpr std::size_t extra_limit = 24U;
+        if (blocks < 8U * 1024U * 1024U) { return; }
+        std::size_t count = std::min(extra_limit, factors.size()) & ~std::size_t{1U};
+        std::size_t bytes = 0U;
+        // Bounds the total size before allocating any mask storage.
+        for (; count != 0U; count -= 2U) {
+            bytes = 0U;
+            for (std::size_t i = 0U; i < count / 2U; ++i) {
+                bytes += static_cast<std::size_t>(factors[i]) * factors[count - 1U - i] + kMaskPadding;
+            }
+            if (bytes <= extra_budget) { break; }
+        }
+        if (count == 0U) { return; }
+        primes_.assign(factors.begin(), factors.begin() + static_cast<std::ptrdiff_t>(count));
+        patterns_.resize(bytes, 0U);
+        sources_.reserve(1U + kGroupMasks.size() + count / 2U);
+        sources_.push_back({presieve_pattern().data(), kPresievePeriodBlocks});
+        for (const auto& group : kGroupMasks) {
+            sources_.push_back({kGroupPatterns.bytes.data() + group.offset, group.period});
+        }
+        std::size_t offset = 0U;
+        // Pairs opposite ends of the factor list to limit the combined periods.
+        for (std::size_t i = 0U; i < count / 2U; ++i) {
+            const u32 p = primes_[i];
+            const u32 q = primes_[count - i - 1U];
+            const std::size_t period = static_cast<std::size_t>(p) * q;
+            sources_.push_back({patterns_.data() + offset, period});
+            for (const u32 prime : {p, q}) {
+                const auto pi = kResidueIndex[prime % 30U];
+                for (std::size_t j = 0U; j < 8U; ++j) {
+                    const std::size_t first = static_cast<std::size_t>(prime * kResidues[j] / 30U);
+                    for (std::size_t block = first; block < period; block += prime) {
+                        patterns_[offset + block] |= kProductMasks[pi][j];
+                    }
+                }
+            }
+            std::copy_n(patterns_.data() + offset, kMaskPadding, patterns_.data() + offset + period);
+            offset += period + kMaskPadding;
+        }
+    }
+
+    // References into the owned storage make copy construction inappropriate.
+    ExtraMasks(const ExtraMasks&) = delete;
+    // Prevents replacing storage referenced by the source views.
+    ExtraMasks& operator=(const ExtraMasks&) = delete;
+    // Keeps every source view at its original owner address.
+    ExtraMasks(ExtraMasks&&) = delete;
+    // Prevents transferring storage while workers are using it.
+    ExtraMasks& operator=(ExtraMasks&&) = delete;
+
+    // Reports the number of leading discovered factors handled by the extended mask bank.
+    [[nodiscard]] std::size_t size() const noexcept { return primes_.size(); }
+
+    // Initializes a tile with fused periodic masks and restores the represented primes.
+    void seed(std::span<u8> composite, const u64 first_block, const u64 first_number,
+              const u64 last_number) const noexcept {
+        if (sources_.empty()) {
+            seed_segment(composite, composite.size(), first_block, first_number, last_number);
+            return;
+        }
+        constexpr std::size_t width = 8U;
+        project<width, true>(composite, first_block, 0U);
+        std::size_t group = width;
+        for (; group + width <= sources_.size(); group += width) {
+            project<width, false>(composite, first_block, group);
+        }
+        switch (sources_.size() - group) {
+        case 7U: project<7U, false>(composite, first_block, group); break;
+        case 6U: project<6U, false>(composite, first_block, group); break;
+        case 5U: project<5U, false>(composite, first_block, group); break;
+        case 4U: project<4U, false>(composite, first_block, group); break;
+        case 3U: project<3U, false>(composite, first_block, group); break;
+        case 2U: project<2U, false>(composite, first_block, group); break;
+        case 1U: project<1U, false>(composite, first_block, group); break;
+        default: break;
+        }
+        if (first_block <= primes_.back() / 30U) {
+            // Restores the factor itself, not any of its composite multiples.
+            const auto restore = [&](const u32 prime) noexcept {
+                const u64 block = prime / 30U;
+                if (block >= first_block && block - first_block < composite.size()) {
+                    composite[static_cast<std::size_t>(block - first_block)] &=
+                        static_cast<u8>(~(u8{1U} << kResidueIndex[prime % 30U]));
+                }
+            };
+            for (const u32 prime : kGroupedPrimes) { restore(prime); }
+            for (const u32 prime : primes_) { restore(prime); }
+        }
+        if (first_block == 0U) { composite[0] |= 1U; }
+        if (first_block == first_number / 30U) {
+            composite[0] |= static_cast<u8>(~kBoundaryMasks.at_or_above[first_number % 30U]);
+        }
+        if (first_block + composite.size() - 1U == last_number / 30U) {
+            composite.back() |= static_cast<u8>(~kBoundaryMasks.at_or_below[last_number % 30U]);
+        }
+    }
+
+private:
+    // A view of one immutable padded mask period; the owner outlives all worker references.
+    struct Source final {
+        const u8* data;
+        std::size_t period;
+    };
+
+    // Projects a fixed-width mask batch with the existing portable native-word merge.
+    template <std::size_t N, bool Initialize>
+    void project(std::span<u8> composite, const u64 first_block, const std::size_t group) const noexcept {
+        std::array<std::size_t, N> phases{}, periods{};
+        std::array<const u8*, N> patterns{};
+        for (std::size_t j = 0U; j < N; ++j) {
+            const auto& g = sources_[group+j];
+            periods[j] = g.period;
+            phases[j] = static_cast<std::size_t>(first_block % g.period);
+            patterns[j] = g.data;
+        }
+        std::size_t written = 0U;
+        while (written < composite.size()) {
+            std::size_t amount = composite.size() - written;
+            std::array<const u8*, N> current{};
+            for (std::size_t j = 0U; j < N; ++j) {
+                amount = std::min(amount, periods[j] - phases[j]);
+                current[j] = patterns[j] + phases[j];
+            }
+            amount = std::min(composite.size() - written, (amount + kMaskPadding) & ~kMaskPadding);
+            merge_masks<N, Initialize>(composite.data() + written, current, amount);
+            written += amount;
+            for (std::size_t j = 0U; j < N; ++j) {
+                phases[j] += amount;
+                if (phases[j] >= periods[j]) { phases[j] -= periods[j]; }
+            }
+        }
+    }
+
+    std::vector<u32> primes_;
+    std::vector<u8> patterns_;
+    std::vector<Source> sources_;
+};
+
+// Compact state of the next wheel-30 product; the low three bits encode the cofactor.
+struct CarriedPrime final {
+    u32 quotient;
+    u32 encoded;
+};
+
+// Keeps prime factors in residue classes so bit masks become compile-time constants.
+struct CarriedGroup final {
+    std::vector<CarriedPrime> factors;
+    std::size_t active = 0U;
+};
+
+// Translates multiplier gaps to block-coordinate carries for each prime residue.
+constexpr auto kCarriedCarries = []() constexpr {
+    std::array<std::array<u8, 8>, 8> result{};
+    for (unsigned pi = 0U; pi < 8U; ++pi) {
+        for (unsigned q = 0U; q < 8U; ++q) {
+            const unsigned r = kResidues[pi];
+            result[pi][q] = static_cast<u8>(r * (kResidues[q] + kWheelGaps[q]) / 30U
+                                            - r * kResidues[q] / 30U);
+        }
+    }
+    return result;
+}();
+
+// Marks a tile using an exact carried next-hit position and a residue-specialized cycle.
+template <std::size_t PI>
+void strike_carried(u8* const destination, const u32 length, CarriedPrime& factor) noexcept {
+    const u32 pblocks = factor.quotient;
+    const u32 prime = pblocks * 30U + kResidues[PI];
+    const auto& masks = kProductMasks[PI];
+    const auto& carries = kCarriedCarries[PI];
+    u32 block = factor.encoded >> 3U;
+    u32 phase = factor.encoded & 7U;
+    if (block >= length) {
+        factor.encoded = ((block - length) << 3U) | phase;
+        return;
+    }
+    for (;;) {
+        if (phase == 0U) {
+            if (block < length && prime <= length - block) {
+                std::array<u32, 8> offsets{};
+                for (std::size_t q = 1U; q < offsets.size(); ++q) {
+                    offsets[q] = pblocks * (kResidues[q] - 1U) + kAbsoluteOffsets[PI][q];
+                }
+                while (prime <= length - block) {
+                    u8* const base = destination + block;
+                    base[0U] |= masks[0];
+                    base[offsets[1]] |= masks[1];
+                    base[offsets[2]] |= masks[2];
+                    base[offsets[3]] |= masks[3];
+                    base[offsets[4]] |= masks[4];
+                    base[offsets[5]] |= masks[5];
+                    base[offsets[6]] |= masks[6];
+                    base[offsets[7]] |= masks[7];
+                    block += prime;
+                }
+            }
+        }
+        // Cases fall through in wheel order, retaining the first unprocessed hit.
+        switch (phase) {
+        case 0U:
+            if (block >= length) { factor.encoded = ((block - length) << 3U) | 0U; return; }
+            destination[block] |= masks[0];
+            block += pblocks * 6U + carries[0];
+            [[fallthrough]];
+        case 1U:
+            if (block >= length) { factor.encoded = ((block - length) << 3U) | 1U; return; }
+            destination[block] |= masks[1];
+            block += pblocks * 4U + carries[1];
+            [[fallthrough]];
+        case 2U:
+            if (block >= length) { factor.encoded = ((block - length) << 3U) | 2U; return; }
+            destination[block] |= masks[2];
+            block += pblocks * 2U + carries[2];
+            [[fallthrough]];
+        case 3U:
+            if (block >= length) { factor.encoded = ((block - length) << 3U) | 3U; return; }
+            destination[block] |= masks[3];
+            block += pblocks * 4U + carries[3];
+            [[fallthrough]];
+        case 4U:
+            if (block >= length) { factor.encoded = ((block - length) << 3U) | 4U; return; }
+            destination[block] |= masks[4];
+            block += pblocks * 2U + carries[4];
+            [[fallthrough]];
+        case 5U:
+            if (block >= length) { factor.encoded = ((block - length) << 3U) | 5U; return; }
+            destination[block] |= masks[5];
+            block += pblocks * 4U + carries[5];
+            [[fallthrough]];
+        case 6U:
+            if (block >= length) { factor.encoded = ((block - length) << 3U) | 6U; return; }
+            destination[block] |= masks[6];
+            block += pblocks * 6U + carries[6];
+            [[fallthrough]];
+        case 7U:
+            if (block >= length) { factor.encoded = ((block - length) << 3U) | 7U; return; }
+            destination[block] |= masks[7];
+            block += pblocks * 2U + carries[7];
+            break;
+        default: return; // State is generated solely from wheel transitions.
+        }
+        phase = 0U;
+    }
+}
+
+// Activates sorted factors once and carries exact hit positions through consecutive tiles.
+template <std::size_t PI>
+void strike_group(CarriedGroup& group, u8* destination, const u32 length,
+                  const u64 first_block) noexcept {
+    for (std::size_t i = 0U; i < group.active; ++i) {
+        strike_carried<PI>(destination, length, group.factors[i]);
+    }
+    while (group.active < group.factors.size()) {
+        auto& factor = group.factors[group.active];
+        const u32 prime = factor.quotient * 30U + kResidues[PI];
+        const u64 square = static_cast<u64>(prime) * prime;
+        if (square / 30U >= first_block + length) { break; }
+        const u64 lower = std::max(first_block * 30U, square);
+        const u64 quotient = lower / prime + static_cast<u64>(lower % prime != 0U);
+        const auto next = kNextMultipliers[quotient % 30U];
+        const u64 q = quotient + next.advance;
+        // The carried path is used only for bounded root sizes and cannot reach UINT64_MAX.
+        const u64 block = q * prime / 30U - first_block;
+        factor.encoded = (static_cast<u32>(block) << 3U) | next.state;
+        strike_carried<PI>(destination, length, factor);
+        ++group.active;
+    }
+}
+
+// Applies residue-specialized kernels without a per-prime dispatch in the hot loop.
+void strike_groups(std::array<CarriedGroup, 8>& groups, u8* destination,
+                   const u32 length, const u64 first_block) noexcept {
+    strike_group<0>(groups[0], destination, length, first_block);
+    strike_group<1>(groups[1], destination, length, first_block);
+    strike_group<2>(groups[2], destination, length, first_block);
+    strike_group<3>(groups[3], destination, length, first_block);
+    strike_group<4>(groups[4], destination, length, first_block);
+    strike_group<5>(groups[5], destination, length, first_block);
+    strike_group<6>(groups[6], destination, length, first_block);
+    strike_group<7>(groups[7], destination, length, first_block);
+}
+
+// Multiplier wheel 2310 skips products already removed by the factors seven and eleven.
+constexpr std::size_t kSparseWheelSize = 480U;
+constexpr auto kSparseResidues = []() constexpr {
+    std::array<u32, kSparseWheelSize> residues{};
+    std::size_t n = 0U;
+    for (unsigned q = 1U; q < 2310U; ++q) {
+        if (kResidueIndex[q % 30U] != 0xFFU && q % 7U != 0U && q % 11U != 0U) {
+            residues[n++] = static_cast<u32>(q);
+        }
+    }
+    return residues;
+}();
+
+// Encodes the distance and index of the first wheel-2310 multiplier at or above a residue.
+// Low nine bits hold the multiplier phase; high bits hold the forward distance.
+static_assert(kSparseResidues.front() == 1U && kSparseResidues.back() == 2309U);
+constexpr auto kSparseNext = []() constexpr {
+    std::array<std::uint16_t, 2310> result{};
+    static_assert(kSparseWheelSize <= 512U);
+    static_assert(kSparseResidues.back() == result.size() - 1U);
+    std::size_t q = 0U;
+    for (std::size_t i = 0U; i < kSparseResidues.size(); ++i) {
+        const std::size_t next = kSparseResidues[i];
+        for (; q < result.size() && q <= next; ++q) {
+            const std::size_t distance = next - q;
+            result[q] = static_cast<std::uint16_t>((distance << 9U) | i);
+        }
+    }
+    return result;
+}();
+
+// One wheel-2310 transition in block coordinates, with no division in its marking loop.
+struct alignas(4) SparseStep final {
+    u8 gap;
+    u8 carry;
+    u8 mask;
+};
+
+constexpr auto kSparseSteps = []() constexpr {
+    std::array<std::array<SparseStep, kSparseWheelSize>, 8> result{};
+    for (std::size_t pi = 0U; pi < 8U; ++pi) {
+        for (std::size_t i = 0U; i < kSparseWheelSize; ++i) {
+            const unsigned q = kSparseResidues[i];
+            const unsigned next = i + 1U == kSparseWheelSize ? 2311U : kSparseResidues[i + 1U];
+            const unsigned r = kResidues[pi];
+            result[pi][i] = {static_cast<u8>(next - q),
+                             static_cast<u8>(r * next / 30U - r * q / 30U),
+                             kProductMasks[pi][kResidueIndex[q % 30U]]};
+        }
+    }
+    return result;
+}();
+
+// Confirms the bound used to size the future-event ring.
+static_assert([]() constexpr {
+    for (const auto& step : kSparseSteps[0]) {
+        if (step.gap == 0U || step.gap > 14U) { return false; }
+    }
+    return true;
+}());
+
+// A bucket entry owns a prime and its next local block and multiplier phase in eight bytes.
+struct BucketStrike final {
+    u32 quotient;
+    u32 encoded;
+};
+static_assert(sizeof(BucketStrike) == 2U * sizeof(u32));
+
+// A bucket queue stores page indices instead of pointers so allocation cannot invalidate links.
+struct BucketQueue final {
+    u32 head = (std::numeric_limits<u32>::max)();
+    u32 tail = (std::numeric_limits<u32>::max)();
+};
+
+// Owns reusable event pages shared by every bucket and residue class in one worker.
+class BucketPages final {
+public:
+    static constexpr u32 none = (std::numeric_limits<u32>::max)();
+    static constexpr std::size_t page_capacity = 128U;
+
+    // Reserves one event per factor, one partially filled page per queue, and two spare pages.
+    void reserve(const std::size_t factors, const std::size_t queues) {
+        limit_ = (factors + page_capacity - 1U) / page_capacity + queues + 2U;
+        pages_.reserve(limit_);
+    }
+
+    // Appends an event to a queue without allocating individual nodes.
+    void push(BucketQueue& queue, const BucketStrike hit) {
+        if (queue.tail == none || pages_[queue.tail].used == page_capacity) {
+            const u32 page = acquire();
+            if (queue.tail == none) { queue.head = page; }
+            else { pages_[queue.tail].next = page; }
+            queue.tail = page;
+        }
+        auto& page = pages_[queue.tail];
+        page.hits[page.used++] = hit;
+    }
+
+    // Detaches the due queue, allowing its events to be rescheduled into other queues.
+    [[nodiscard]] static u32 detach(BucketQueue& queue) noexcept {
+        const u32 head = queue.head;
+        queue = {};
+        return head;
+    }
+
+    // Returns the next page in a detached chain.
+    [[nodiscard]] u32 next(const u32 page) const noexcept { return pages_[page].next; }
+    // Returns the initialized event count of a page.
+    [[nodiscard]] u32 used(const u32 page) const noexcept { return pages_[page].used; }
+    // Copies one initialized event, so no reference survives a possible page allocation.
+    [[nodiscard]] BucketStrike hit(const u32 page, const u32 index) const noexcept {
+        return pages_[page].hits[index];
+    }
+
+    // Returns a drained page to the worker-local free list.
+    void release(const u32 page) noexcept {
+        pages_[page].next = free_;
+        free_ = page;
+    }
+
+private:
+    // Holds initialized event storage and the linked-page metadata.
+    struct Page final {
+        // Initializes a new page once; recycled pages overwrite only their live entries.
+        Page() noexcept : hits{}, next(none), used(0U) {}
+        std::array<BucketStrike, page_capacity> hits;
+        u32 next;
+        u32 used;
+    };
+
+    // Reuses a drained page or appends within the pre-reserved pool.
+    [[nodiscard]] u32 acquire() {
+        if (free_ != none) {
+            const u32 page = free_;
+            free_ = pages_[page].next;
+            pages_[page].next = none;
+            pages_[page].used = 0U;
+            return page;
+        }
+        if (pages_.size() == limit_) { throw std::logic_error("bucket page budget exhausted"); }
+        const u32 page = static_cast<u32>(pages_.size());
+        pages_.emplace_back();
+        return page;
+    }
+
+    std::vector<Page> pages_;
+    std::size_t limit_ = 0U;
+    u32 free_ = none;
+};
+
+// Owns carried dense/medium states and a reusable ring of sparse event buckets.
+class RollingSieve final {
+public:
+    // Builds only states needed by this contiguous worker range; primes activate at p*p.
+    RollingSieve(const std::vector<u32>& factors, const u64 final_block,
+                 const std::size_t capacity, const u64 final_number, const ExtraMasks& extra)
+        : factors_(factors), extra_(extra), final_block_(final_block), capacity_(static_cast<u32>(capacity)),
+          shift_(static_cast<unsigned>(std::countr_zero(capacity_))) {
+        const u64 high = final_block == kMaximumSupportedNumber / 30U ? final_number
+            : std::min(final_number, (final_block + 1U) * 30U - 1U);
+        const u32 bucket_limit = capacity_ / 4U;
+        const u32 dense_limit = 8192U, middle_limit = 16384U;
+        const auto stop = std::upper_bound(factors.begin(), factors.end(), isqrt_u64(high));
+        sparse_end_ = static_cast<std::size_t>(stop - factors.begin());
+        sparse_next_ = sparse_end_;
+        std::array<std::size_t, 8> dense_sizes{}, middle_sizes{}, medium_sizes{};
+        const std::size_t begin = std::min(extra_.size(), sparse_end_);
+        for (std::size_t i = begin; i < sparse_end_ && factors[i] <= bucket_limit; ++i) {
+            auto& sizes = factors[i] <= dense_limit ? dense_sizes : factors[i] <= middle_limit ? middle_sizes : medium_sizes;
+            ++sizes[kResidueIndex[factors[i] % 30U]];
+        }
+        for (std::size_t i = 0U; i < 8U; ++i) {
+            dense_[i].factors.reserve(dense_sizes[i]);
+            middle_[i].factors.reserve(middle_sizes[i]);
+            medium_[i].factors.reserve(medium_sizes[i]);
+        }
+        for (std::size_t i = begin; i < sparse_end_; ++i) {
+            const u32 p = factors[i];
+            if (p > bucket_limit) { sparse_next_ = i; break; }
+            auto& groups = p <= dense_limit ? dense_ : p <= middle_limit ? middle_ : medium_;
+            groups[kResidueIndex[p % 30U]].factors.push_back({p / 30U, 0U});
+        }
+        // Largest wheel-2310 gap is 14; one extra segment covers activation inside a segment.
+        if (sparse_next_ < sparse_end_) {
+            const u64 gap = static_cast<u64>(factors[sparse_end_ - 1U]) * 14U / 30U + 2U;
+            const auto slots = static_cast<std::size_t>(gap / capacity_ + 3U);
+            buckets_.resize(std::bit_ceil(slots));
+            bucket_mask_ = buckets_.size() - 1U;
+            pages_.reserve(sparse_end_ - sparse_next_, 8U * buckets_.size());
+        }
+    }
+
+    // Sieves exactly the next contiguous span, then advances all states to its successor.
+    void mark(std::span<u8> composite, const u64 first_block,
+              const u64 first_number, const u64 last_number) {
+        const u32 length = static_cast<u32>(composite.size());
+        const u32 tile_capacity = 32768U, middle_capacity = 131072U;
+        for (u32 outer = 0U; outer < length;) {
+            const u32 span = std::min(middle_capacity, length - outer);
+            for (u32 offset = 0U; offset < span;) {
+                const u32 count = std::min(tile_capacity, span - offset);
+                const auto tile = composite.subspan(static_cast<std::size_t>(outer) + offset, count);
+                extra_.seed(tile, first_block + outer + offset, first_number, last_number);
+                strike_groups(dense_, tile.data(), count, first_block + outer + offset);
+                offset += count;
+            }
+            strike_groups(middle_, composite.data() + outer, span, first_block + outer);
+            outer += span;
+        }
+        strike_groups(medium_, composite.data(), length, first_block);
+        if (!buckets_.empty()) {
+            activate_sparse(first_block, length);
+            strike_sparse(composite, first_block);
+            cursor_ = (cursor_ + 1U) & bucket_mask_;
+        }
+    }
+
+    // Marks and summarizes the next segment without changing the public result contract.
+    [[nodiscard]] SieveResult process(std::span<u8> composite, const u64 first_block,
+                                      const u64 first_number, const u64 last_number) {
+        mark(composite, first_block, first_number, last_number);
+        const std::size_t length = composite.size();
+        SieveResult result{};
+        result.count = count_clear_bits(composite, length);
+        if (result.count != 0U) {
+            result.last_prime = find_last_prime(composite, length, first_block);
+        }
+        return result;
+    }
+
+private:
+    // Schedules a local offset in a power-of-two bucket ring.
+    void schedule(const u32 quotient, const u32 pi, const u32 state, const u64 delta,
+                  const u64 first_block) {
+        if (delta > final_block_ - first_block) { return; }
+        const auto slot = (cursor_ + static_cast<std::size_t>(delta >> shift_)) & bucket_mask_;
+        const u32 offset = static_cast<u32>(delta & (static_cast<u64>(capacity_) - 1U));
+        pages_.push(buckets_[slot][pi], {quotient, (offset << 9U) | state});
+    }
+
+    // Initializes new sparse factors once, at the square or the first reachable multiple.
+    void activate_sparse(const u64 first_block, const u32 length) {
+        const u64 high_block = first_block + length - 1U;
+        while (sparse_next_ < sparse_end_) {
+            const u32 p = factors_[sparse_next_];
+            const u64 square = static_cast<u64>(p) * p;
+            if (square / 30U > high_block) { break; }
+            ++sparse_next_;
+            const u64 lower = std::max(square, first_block * 30U);
+            const u64 quotient = lower / p + static_cast<u64>(lower % p != 0U);
+            const auto next = kSparseNext[quotient % 2310U];
+            const u64 q = quotient + (next >> 9U);
+            if (q > kMaximumSupportedNumber / p) { continue; }
+            schedule(p / 30U, kResidueIndex[p % 30U], next & 511U, q * p / 30U - first_block, first_block);
+        }
+    }
+
+    // Processes a residue group of due events, avoiding division and dispatch per hit.
+    template <std::size_t PI>
+    void strike_bucket(std::span<u8> composite, const u64 first_block) {
+        u32 page = BucketPages::detach(buckets_[cursor_][PI]);
+        const u32 length = static_cast<u32>(composite.size());
+        const auto& steps = kSparseSteps[PI];
+        while (page != BucketPages::none) {
+            const u32 next = pages_.next(page);
+            const u32 used = pages_.used(page);
+            for (u32 i = 0U; i < used; ++i) {
+                const BucketStrike hit = pages_.hit(page, i);
+                const u32 quotient = hit.quotient;
+                u32 block = hit.encoded >> 9U;
+                u32 phase = hit.encoded & 511U;
+                while (block < length) {
+                    const auto step = steps[phase];
+                    composite[block] |= step.mask;
+                    block += quotient * step.gap + step.carry;
+                    ++phase;
+                    if (phase == kSparseWheelSize) { phase = 0U; }
+                }
+                schedule(quotient, PI, phase, block, first_block);
+            }
+            pages_.release(page);
+            page = next;
+        }
+    }
+
+    // Dispatches only once per residue group and segment.
+    void strike_sparse(std::span<u8> composite, const u64 first_block) {
+        strike_bucket<0U>(composite, first_block);
+        strike_bucket<1U>(composite, first_block);
+        strike_bucket<2U>(composite, first_block);
+        strike_bucket<3U>(composite, first_block);
+        strike_bucket<4U>(composite, first_block);
+        strike_bucket<5U>(composite, first_block);
+        strike_bucket<6U>(composite, first_block);
+        strike_bucket<7U>(composite, first_block);
+    }
+
+    const std::vector<u32>& factors_;
+    const ExtraMasks& extra_;
+    u64 final_block_;
+    u32 capacity_;
+    unsigned shift_;
+    std::array<CarriedGroup, 8> dense_{};
+    std::array<CarriedGroup, 8> middle_{};
+    std::array<CarriedGroup, 8> medium_{};
+    std::size_t sparse_next_ = 0U;
+    std::size_t sparse_end_ = 0U;
+    std::vector<std::array<BucketQueue, 8>> buckets_;
+    BucketPages pages_;
+    std::size_t bucket_mask_ = 0U;
+    std::size_t cursor_ = 0U;
+};
+
+// Restricts carried offsets to a proven 32-bit domain and limits logical state storage.
+constexpr u64 kRollingMaxRoot = 4194304U;
+constexpr u64 kRollingStateBudget = 16U * 1024U * 1024U;
+constexpr u64 kRollingMaxNumber = kRollingMaxRoot * kRollingMaxRoot;
+
+// Chooses power-of-two outer spans while retaining enough independent work for all workers.
+[[nodiscard]] RangeGeometry rolling_geometry(const RangeGeometry& geometry,
+                                             const u64 first_number, const u64 last_number,
+                                             const unsigned workers) noexcept {
+    const u64 per_worker = geometry.block_count / workers;
+    const u64 target = last_number >= 68719476736ULL ? 1048576U : 524288U;
+    const u64 capacity = std::bit_floor(std::max<u64>(kSegmentBlocks,
+        std::min(target, per_worker / 2U)));
+    return make_range_geometry(first_number, last_number, static_cast<std::size_t>(capacity));
+}
+
+// Selects the carried path only when setup is amortized and state fits the logical budget.
+[[nodiscard]] bool use_rolling_sieve(const RangeGeometry& geometry,
+                                     const std::vector<u32>& factors, const u64 last_number,
+                                     const unsigned workers) noexcept {
+    return last_number <= kRollingMaxNumber && geometry.segment_count >= workers &&
+           geometry.block_count / workers >= 2U * kSegmentBlocks &&
+           std::has_single_bit(geometry.segment_blocks) &&
+           factors.size() <= kRollingStateBudget / (8U * static_cast<u64>(workers));
+}
+
 // Enumerates base factors in ascending order with bounded temporary wheel storage.
 // A visitor may consume them directly or retain them for reuse by multiple segments.
 template <typename Visitor>
 void visit_wheel_base_primes(const u64 root, Visitor&& visit) {
+    if (root < kFirstUnmaskedPrime) { return; }
     static_cast<void>(presieve_pattern());
     const auto factors = build_base_primes_odd(root);
     constexpr u64 first_block = kFirstUnmaskedPrime / 30U;
     const u64 last_block = root / 30U;
-    const std::size_t capacity = static_cast<std::size_t>(
-        std::min<u64>(kSegmentBlocks, last_block - first_block + 1U));
+    const u64 blocks = last_block - first_block + 1U;
+    const std::size_t capacity = static_cast<std::size_t>(std::min<u64>(524288U, blocks));
     const auto storage = std::make_unique_for_overwrite<u8[]>(capacity);
+    const ExtraMasks masks(factors, blocks);
+    // Only multi-segment base generation needs carried state; its factor root is at most 65535.
+    const bool carry = blocks > capacity;
+    std::unique_ptr<RollingSieve> rolling;
+    if (carry) { rolling = std::make_unique<RollingSieve>(factors, last_block, capacity, root, masks); }
     for (u64 block = first_block; block <= last_block;) {
-        const std::size_t count = static_cast<std::size_t>(
-            std::min<u64>(capacity, last_block - block + 1U));
+        const std::size_t count = static_cast<std::size_t>(std::min<u64>(capacity, last_block - block + 1U));
         const std::span<u8> composite(storage.get(), count);
-        sieve_block_span(composite, block, count, kFirstUnmaskedPrime, root, factors);
-        u64 base = block * 30U;
-        for (const u8 byte : composite) {
-            unsigned available = static_cast<u8>(~byte);
+        if (rolling) { rolling->mark(composite, block, kFirstUnmaskedPrime, root); }
+        else { sieve_block_span(composite, block, count, kFirstUnmaskedPrime, root, factors); }
+        std::size_t index = 0U;
+        // On little-endian hosts native word bit order is identical to wheel byte order.
+        // The byte fallback preserves numeric ordering on every other standard byte order.
+        if constexpr (std::endian::native == std::endian::little) {
+            for (; count - index >= sizeof(u64); index += sizeof(u64)) {
+                u64 available = ~load_mask_word(composite.data() + index);
+                const u64 base = (block + index) * 30U;
+                while (available != 0U) {
+                    const unsigned bit = static_cast<unsigned>(std::countr_zero(available));
+                    visit(static_cast<u32>(base + 30U * (bit >> 3U) + kResidues[bit & 7U]));
+                    available &= available - 1U;
+                }
+            }
+        }
+        for (; index < count; ++index) {
+            unsigned available = static_cast<u8>(~composite[index]);
+            const u64 base = (block + index) * 30U;
             while (available != 0U) {
                 const unsigned ri = static_cast<unsigned>(std::countr_zero(available));
                 visit(static_cast<u32>(base + kResidues[ri]));
                 available &= available - 1U;
             }
-            base += 30U;
         }
         block += count;
     }
@@ -1261,6 +1920,24 @@ void worker_run(WorkerState& state,
     state.result = local;
 }
 
+// Processes a contiguous segment job with private carried states and a private bucket pool.
+void rolling_job(WorkerState& state, const u64 first_segment, const u64 end_segment,
+                 const RangeGeometry& geometry, const u64 last_number,
+                 const std::vector<u32>& factors, const ExtraMasks& masks, SieveResult& total) {
+    const u64 capacity = geometry.segment_blocks;
+    const u64 final_block = end_segment == geometry.segment_count ? geometry.last_block
+        : geometry.first_block + end_segment * capacity - 1U;
+    RollingSieve rolling(factors, final_block, geometry.segment_blocks, last_number, masks);
+    for (u64 segment = first_segment; segment < end_segment; ++segment) {
+        const u64 first = geometry.first_block + segment * capacity;
+        const auto count = static_cast<std::size_t>(std::min(capacity, geometry.last_block - first + 1U));
+        const auto result = rolling.process(std::span<u8>(state.storage.get(), count), first,
+                                            geometry.wheel_first_number, last_number);
+        total.count += result.count;
+        total.last_prime = std::max(total.last_prime, result.last_prime);
+    }
+}
+
 // Owns a bounded output buffer and converts directly into its unused storage.
 class PrimeOutputBuffer final {
 public:
@@ -1385,10 +2062,11 @@ SieveResult run_range(const u64 first_number,
     }
     thread_count = std::min(thread_count, max_useful_threads(first_number, last_number));
     geometry = adapt_geometry(geometry, first_number, last_number, thread_count);
-
-    // Base primes only need to reach sqrt(last_number), independent of first_number.
+    // Keep the original streaming geometry for high, narrow intervals.
     const bool stream_factors = use_factor_stream(geometry, last_number, thread_count);
     const std::vector<u32> base_primes = stream_factors ? std::vector<u32>{} : build_base_primes(last_number);
+    const bool carry = !stream_factors && use_rolling_sieve(geometry, base_primes, last_number, thread_count);
+    if (carry) { geometry = rolling_geometry(geometry, first_number, last_number, thread_count); }
     const unsigned workers = static_cast<unsigned>(
         std::min<u64>(static_cast<u64>(thread_count), geometry.segment_count));
     const std::size_t worker_block_capacity = static_cast<std::size_t>(
@@ -1400,7 +2078,45 @@ SieveResult run_range(const u64 first_number,
         states.emplace_back(worker_block_capacity);
     }
 
-    if (stream_factors) {
+    if (carry) {
+        const ExtraMasks masks(base_primes, geometry.block_count);
+        if (workers == 1U) {
+            rolling_job(states[0], 0U, geometry.segment_count, geometry, last_number,
+                        base_primes, masks, states[0].result);
+        } else {
+            // Each job is contiguous, but several jobs per worker balance the growing factor root.
+            const u64 jobs = static_cast<u64>(workers) * 8U;
+            const u64 balanced = (geometry.segment_count + workers - 1U) / workers;
+            const u64 chunk = std::min(balanced,
+                std::max<u64>(32U, (geometry.segment_count + jobs - 1U) / jobs));
+            std::atomic<u64> next_segment{0U};
+            std::atomic<bool> cancelled{false};
+            std::vector<std::exception_ptr> errors(workers);
+            std::vector<std::jthread> threads;
+            threads.reserve(workers);
+            for (unsigned worker = 0U; worker < workers; ++worker) {
+                // Assigns disjoint jobs with a relaxed atomic; all result storage is worker-local.
+                threads.emplace_back([&, worker]() noexcept {
+                    try {
+                        SieveResult local{};
+                        while (!cancelled.load(std::memory_order_relaxed)) {
+                            const u64 first = next_segment.fetch_add(chunk, std::memory_order_relaxed);
+                            if (first >= geometry.segment_count) { break; }
+                            const u64 end = std::min(first + chunk, geometry.segment_count);
+                            rolling_job(states[worker], first, end, geometry, last_number,
+                                        base_primes, masks, local);
+                        }
+                        states[worker].result = local;
+                    } catch (...) {
+                        errors[worker] = std::current_exception();
+                        cancelled.store(true, std::memory_order_relaxed);
+                    }
+                });
+            }
+            for (auto& thread : threads) { thread.join(); }
+            for (const auto& error : errors) { if (error) { std::rethrow_exception(error); } }
+        }
+    } else if (stream_factors) {
         if (workers == 1U) { process_streamed_segment(states[0], geometry, last_number); }
         else { process_streamed_segments(states, geometry, last_number); }
     } else if (workers == 1U) {
@@ -1467,6 +2183,9 @@ SieveResult run_range_and_write(const u64 first_number,
 
         const bool stream_factors = use_factor_stream(geometry, last_number, thread_count);
         const std::vector<u32> base_primes = stream_factors ? std::vector<u32>{} : build_base_primes(last_number);
+        const bool carry = thread_count == 1U && !stream_factors &&
+            use_rolling_sieve(geometry, base_primes, last_number, thread_count);
+        if (carry) { geometry = rolling_geometry(geometry, first_number, last_number, thread_count); }
         const unsigned workers = static_cast<unsigned>(
             std::min<u64>(static_cast<u64>(thread_count), geometry.segment_count));
         const std::size_t worker_block_capacity = static_cast<std::size_t>(
@@ -1480,7 +2199,23 @@ SieveResult run_range_and_write(const u64 first_number,
 
         // Process at most one segment per worker at a time, then serialize completed segments in order.
         // A persistent pool bounds memory and avoids repeatedly creating threads for very large ranges.
-        if (stream_factors && workers > 1U) {
+        if (carry) {
+            const ExtraMasks masks(base_primes, geometry.block_count);
+            RollingSieve rolling(base_primes, geometry.last_block, geometry.segment_blocks, last_number, masks);
+            auto& state = states[0];
+            for (u64 segment = 0U; segment < geometry.segment_count; ++segment) {
+                state.first_block = geometry.first_block + segment * geometry.segment_blocks;
+                state.block_count = static_cast<std::size_t>(std::min<u64>(geometry.segment_blocks,
+                    geometry.last_block - state.first_block + 1U));
+                const std::span<u8> composite(state.storage.get(), state.block_count);
+                const auto result = rolling.process(composite, state.first_block,
+                                                    geometry.wheel_first_number, last_number);
+                total.count += result.count;
+                total.last_prime = std::max(total.last_prime, result.last_prime);
+                append_segment_primes(buffer, composite, state.block_count, state.first_block,
+                                      output_first_number, output_last_number);
+            }
+        } else if (stream_factors && workers > 1U) {
             process_streamed_segments(states, geometry, last_number);
             for (const auto& state : states) {
                 total.count += state.result.count;

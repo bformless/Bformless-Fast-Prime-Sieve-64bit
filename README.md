@@ -129,23 +129,23 @@ These are single recorded runs under the stated machine settings. No repeated-ru
 
 ```text
 bformless_fast_sieve.exe --DavesBenchmark --threads 14
-Passes: 724315, Time: 5.0004656, Avg: 6.90371675e-06, Limit: 1000000, Count: 78498, Valid: true
-bformless_fast_sieve_cpp20_wheel30_p19_pack113;724315;5.000466;14;algorithm=wheel,faithful=yes,bits=1
+Passes: 1395274, Time: 5.0003469, Avg: 3.58377415e-06, Limit: 1000000, Count: 78498, Valid: true
+bformless_fast_sieve_cpp20_wheel30_p19_pack113;1395274;5.000347;14;algorithm=wheel,faithful=yes,bits=1
 ```
 
 ### 1 thread
 
 ```text
 bformless_fast_sieve.exe --DavesBenchmark --threads 1
-Passes: 44571, Time: 5.0000346, Avg: 0.000112181342, Limit: 1000000, Count: 78498, Valid: true
-bformless_fast_sieve_cpp20_wheel30_p19_pack113;44571;5.000035;1;algorithm=wheel,faithful=yes,bits=1
+Passes: 117391, Time: 5.0000164, Avg: 4.25928427e-05, Limit: 1000000, Count: 78498, Valid: true
+bformless_fast_sieve_cpp20_wheel30_p19_pack113;117391;5.000016;1;algorithm=wheel,faithful=yes,bits=1
 ```
 
 ### 1 Trillion Number Search with 14 threads
 
 ```text
-bformless_fast_sieve.exe --firstnumber 2 --lastnumber 1000000000000 --threads 14
-elapsed_seconds=41.0583033
+bformless_fast_sieve.exe --threads 14 --firstnumber 2 --lastnumber 1000000000000
+elapsed_seconds=23.5738825
 search_firstnumber=2
 search_lastnumber=1000000000000
 output_mode=none
@@ -157,8 +157,8 @@ last_prime=999999999989
 ### 1 Trillion Number Search with 1 thread
 
 ```text
-bformless_fast_sieve.exe --firstnumber 2 --lastnumber 1000000000000 --threads 1
-elapsed_seconds=561.441015
+bformless_fast_sieve.exe --threads 1 --firstnumber 2 --lastnumber 1000000000000
+elapsed_seconds=302.509998
 search_firstnumber=2
 search_lastnumber=1000000000000
 output_mode=none
@@ -166,6 +166,7 @@ threads=1
 prime_count=37607912018
 last_prime=999999999989
 ```
+
 
 ## Support the Developer and Future Projects
 

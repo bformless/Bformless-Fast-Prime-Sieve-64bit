@@ -7,7 +7,7 @@
 // ------------------------------------------------------------------------------------------------------------------------------------------------------------
 //
 // Date: 07-31-2019
-// changed on: 09-28-2026
+// changed on: 12-02-2026
 
 #ifndef FAST_SIEVE_SIEVE_HPP
 #define FAST_SIEVE_SIEVE_HPP
@@ -27,7 +27,7 @@ inline constexpr u64 kMaximumSupportedNumber = (std::numeric_limits<u64>::max)()
 // Dave's Garage benchmark always uses the canonical one-million upper bound.
 inline constexpr u64 kDaveBenchmarkLimit = 1000000U;
 
-// Summarizes a prime search over an inclusive numeric range.
+// Summarizes an inclusive range; last_prime is zero if no prime exists.
 struct SieveResult final {
     u64 count = 0U;
     u64 last_prime = 0U;
@@ -42,13 +42,18 @@ struct DaveBenchmarkResult final {
     bool valid = false;
 };
 
-// Searches all primes in the inclusive range [first_number, last_number].
+// Searches [first_number, last_number], requiring 2 <= first_number <= last_number.
+// Invalid ranges throw invalid_argument; allocation and worker failures propagate.
+// Zero threads means one; larger requests are capped. Calls own independent state.
 [[nodiscard]] SieveResult run_range(u64 first_number,
                                     u64 last_number,
                                     unsigned thread_count = 1U);
 
 // Searches the inclusive range and writes selected primes one per line in ascending order.
 // The output interval must be a non-empty subrange of the searched interval.
+// The caller owns the stream and must prevent concurrent access to it.
+// Invalid ranges throw invalid_argument; detected write failures propagate.
+// On failure, a prefix may have been written. The caller flushes/closes the stream.
 [[nodiscard]] SieveResult run_range_and_write(u64 first_number,
                                               u64 last_number,
                                               u64 output_first_number,
@@ -70,6 +75,8 @@ struct DaveBenchmarkResult final {
 [[nodiscard]] unsigned max_benchmark_threads() noexcept;
 
 // Executes and validates the canonical Dave's Garage benchmark workload.
+// Finite nonpositive durations select five seconds; nonfinite or excessive values throw.
+// Zero threads means one; larger requests are capped.
 [[nodiscard]] DaveBenchmarkResult run_daves_benchmark(unsigned thread_count = 1U,
                                                        double minimum_seconds = 5.0);
 

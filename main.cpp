@@ -7,7 +7,7 @@
 // ------------------------------------------------------------------------------------------------------------------------------------------------------------
 //
 // Date: 07-31-2019
-// changed on: 09-28-2026
+// changed on: 12-02-2026
 
 #include "sieve.hpp"
 
@@ -20,6 +20,8 @@
 #include <locale>
 #include <string>
 #include <string_view>
+#include <stdexcept>
+#include <system_error>
 
 namespace {
 
@@ -126,6 +128,14 @@ void print_help(std::ostream& output, const char* executable) {
         << " --output_startnumber 1000 --output_endnumber 2000\n";
 }
 
+// Flushes an externally visible success record and detects delivery failure.
+void flush_output(std::ostream& output) {
+    output.flush();
+    if (!output) {
+        throw std::runtime_error("output stream write failed");
+    }
+}
+
 // Reports a command-line error together with the complete help text.
 [[nodiscard]] int command_line_error(const char* executable, const std::string_view message) {
     std::cerr << "error: " << message << "\n\n";
@@ -203,6 +213,7 @@ void print_help(std::ostream& output, const char* executable) {
             options.have_output_last_number = true;
         } else if (argument == "--help" || argument == "-h") {
             print_help(std::cout, argv[0]);
+            flush_output(std::cout);
             return 1;
         } else {
             return command_line_error(argv[0], std::string("unknown option: ") + std::string(argument));
@@ -282,6 +293,7 @@ void print_help(std::ostream& output, const char* executable) {
             have_label = true;
         } else if (argument == "--help" || argument == "-h") {
             print_help(std::cout, argv[0]);
+            flush_output(std::cout);
             return 0;
         } else {
             return command_line_error(argv[0], "invalid benchmark option");
@@ -312,6 +324,7 @@ void print_help(std::ostream& output, const char* executable) {
               << ", Limit: " << fast_sieve::kDaveBenchmarkLimit
               << ", Count: " << result.sieve.count
               << ", Valid: " << (result.valid ? "true" : "false") << '\n';
+    flush_output(std::cerr);
 
     if (!result.valid) {
         return 1;
@@ -322,6 +335,7 @@ void print_help(std::ostream& output, const char* executable) {
               << std::fixed << std::setprecision(6) << result.elapsed_seconds << ';'
               << result.threads
               << ";algorithm=wheel,faithful=yes,bits=1\n";
+    flush_output(std::cout);
     return 0;
 }
 
@@ -335,6 +349,7 @@ int main(int argc, char** argv) {
         // With no arguments the program performs no work and prints the complete help text.
         if (argc == 1) {
             print_help(std::cout, argv[0]);
+            flush_output(std::cout);
             return 0;
         }
 
@@ -374,10 +389,12 @@ int main(int argc, char** argv) {
                 options.output_last_number,
                 options.threads,
                 *prime_output);
-            prime_output->flush();
-            if (!*prime_output) {
-                std::cerr << "fatal: output stream write failed\n";
-                return 1;
+            flush_output(*prime_output);
+            if (options.use_output_file) {
+                file_output.close();
+                if (!file_output) {
+                    throw std::runtime_error("output file close failed");
+                }
             }
         } else {
             result = fast_sieve::run_range(
@@ -402,6 +419,7 @@ int main(int argc, char** argv) {
         std::cerr << "threads=" << options.threads << '\n'
                   << "prime_count=" << result.count << '\n'
                   << "last_prime=" << result.last_prime << '\n';
+        flush_output(std::cerr);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "fatal: " << error.what() << '\n';

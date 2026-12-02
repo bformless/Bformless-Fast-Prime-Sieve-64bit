@@ -30,6 +30,7 @@
 #include <ostream>
 #include <span>
 #include <stdexcept>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -1538,7 +1539,7 @@ constexpr u64 kRollingMaxNumber = kRollingMaxRoot * kRollingMaxRoot;
 }
 
 // Enumerates base factors in ascending order with bounded temporary wheel storage.
-// A visitor may consume them directly or retain them for reuse by multiple segments.
+// A visitor returns false to stop enumeration; true continues in ascending order.
 template <typename Visitor>
 void visit_wheel_base_primes(const u64 root, Visitor&& visit) {
     if (root < kFirstUnmaskedPrime) { return; }
@@ -1568,7 +1569,9 @@ void visit_wheel_base_primes(const u64 root, Visitor&& visit) {
                 const u64 base = (block + index) * 30U;
                 while (available != 0U) {
                     const unsigned bit = static_cast<unsigned>(std::countr_zero(available));
-                    visit(static_cast<u32>(base + 30U * (bit >> 3U) + kResidues[bit & 7U]));
+                    if (!visit(static_cast<u32>(base + 30U * (bit >> 3U) + kResidues[bit & 7U]))) {
+                        return;
+                    }
                     available &= available - 1U;
                 }
             }
@@ -1578,7 +1581,7 @@ void visit_wheel_base_primes(const u64 root, Visitor&& visit) {
             const u64 base = (block + index) * 30U;
             while (available != 0U) {
                 const unsigned ri = static_cast<unsigned>(std::countr_zero(available));
-                visit(static_cast<u32>(base + kResidues[ri]));
+                if (!visit(static_cast<u32>(base + kResidues[ri]))) { return; }
                 available &= available - 1U;
             }
         }
@@ -1600,7 +1603,11 @@ void visit_wheel_base_primes(const u64 root, Visitor&& visit) {
         primes.reserve(static_cast<std::size_t>(estimate));
     }
     // Retains each factor for the subsequent independent range segments.
-    visit_wheel_base_primes(root, [&primes](const u32 prime) { primes.push_back(prime); });
+    // Retains each factor and requests the next one.
+    visit_wheel_base_primes(root, [&primes](const u32 prime) {
+        primes.push_back(prime);
+        return true;
+    });
     return primes;
 }
 
@@ -1724,10 +1731,38 @@ void process_streamed_segment(WorkerState& state, const RangeGeometry& geometry,
     const std::span<u8> composite(state.storage.get(), state.block_count);
     seed_segment(composite, state.block_count, state.first_block,
                  geometry.wheel_first_number, last_number);
-    // Marks each factor immediately; no complete base-prime list is retained.
-    visit_wheel_base_primes(isqrt_u64(last_number), [&](const u32 prime) noexcept {
-        mark_prime(composite, state.block_count, state.first_block, last_number, prime);
-    });
+    // A fully marked segment cannot acquire new candidates from later factors.
+    constexpr u8 fully_marked = 0xFFU;
+    if (std::all_of(composite.begin(), composite.end(),
+                    // Tests whether the presieve has eliminated every bit in a byte.
+                    [](const u8 byte) noexcept { return byte == fully_marked; })) {
+        state.result = {};
+        return;
+    }
+
+    const unsigned available = static_cast<u8>(~composite[0]);
+    if (state.block_count == 1U && std::has_single_bit(available)) {
+        // A single surviving candidate needs only the divisibility test of each strike.
+        const u64 candidate = find_last_prime(composite, 1U, state.first_block);
+        // Stops at the first remaining divisor; the presieve handles smaller factors.
+        visit_wheel_base_primes(isqrt_u64(candidate), [&](const u32 prime) noexcept {
+            if (candidate % prime != 0U) { return true; }
+            composite[0] = fully_marked;
+            return false;
+        });
+    } else if (state.block_count == 1U) {
+        // A single byte permits a cheap termination check after each strike.
+        visit_wheel_base_primes(isqrt_u64(last_number), [&](const u32 prime) noexcept {
+            mark_prime(composite, 1U, state.first_block, last_number, prime);
+            return composite[0] != fully_marked;
+        });
+    } else {
+        // Marks each factor immediately without retaining a complete base-prime list.
+        visit_wheel_base_primes(isqrt_u64(last_number), [&](const u32 prime) noexcept {
+            mark_prime(composite, state.block_count, state.first_block, last_number, prime);
+            return true;
+        });
+    }
     state.result.count = count_clear_bits(composite, state.block_count);
     state.result.last_prime = state.result.count == 0U ? 0U
         : find_last_prime(composite, state.block_count, state.first_block);
@@ -1886,6 +1921,7 @@ void process_streamed_segments(std::vector<WorkerState>& states,
             pool.process_batch(0U, workers);
             factors.clear();
         }
+        return true;
     });
     if (!factors.empty()) { pool.process_batch(0U, workers); }
     action = Action::finish;
@@ -2162,6 +2198,9 @@ SieveResult run_range_and_write(const u64 first_number,
         throw std::invalid_argument("invalid search or output range");
     }
 
+    if (!output) {
+        throw std::runtime_error("output stream is not writable");
+    }
     SieveResult total = small_prime_result_range(first_number, last_number);
     PrimeOutputBuffer buffer(output);
 
@@ -2305,7 +2344,10 @@ unsigned max_benchmark_threads() noexcept {
 
 // Executes the canonical 5-second benchmark and validates the known one-million result.
 DaveBenchmarkResult run_daves_benchmark(unsigned thread_count, double minimum_seconds) {
-    if (!(minimum_seconds > 0.0)) {
+    if (!std::isfinite(minimum_seconds)) {
+        throw std::invalid_argument("benchmark duration must be finite");
+    }
+    if (minimum_seconds <= 0.0) {
         minimum_seconds = 5.0;
     }
     if (thread_count == 0U) {
@@ -2322,8 +2364,7 @@ DaveBenchmarkResult run_daves_benchmark(unsigned thread_count, double minimum_se
     using Clock = std::chrono::steady_clock;
     const auto requested = std::chrono::duration<long double>(minimum_seconds);
     // Leave ample conversion headroom, including on platforms with a double-width long double.
-    if (!std::isfinite(minimum_seconds) ||
-        requested > std::chrono::duration<long double>(Clock::duration::max() / 2)) {
+    if (requested > std::chrono::duration<long double>(Clock::duration::max() / 2)) {
         throw std::invalid_argument("benchmark duration exceeds clock range");
     }
     const auto duration = std::chrono::duration_cast<Clock::duration>(requested);
@@ -2359,6 +2400,8 @@ DaveBenchmarkResult run_daves_benchmark(unsigned thread_count, double minimum_se
             throw;
         }
 
+        // Exclude worker creation and readiness from the timed benchmark interval.
+        ready.wait();
         const auto start = std::chrono::steady_clock::now();
         try {
             deadline = checked_deadline(start, duration);
@@ -2367,7 +2410,6 @@ DaveBenchmarkResult run_daves_benchmark(unsigned thread_count, double minimum_se
             start_gate.count_down();
             throw;
         }
-        ready.wait();
         start_gate.count_down();
         for (auto& worker : workers) {
             worker.join();

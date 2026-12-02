@@ -143,7 +143,7 @@ bformless_fast_sieve_cpp20_wheel30_p19_pack113;117391;5.000016;1;algorithm=wheel
 
 ### Direct comparison
 
-`rogiervdam_extend`  
+`rogiervandam_extend`  
 `██████████░░░░░░░░░░░░░░`
 
 `bformless_fast_sieve_cpp20_wheel30_p19_pack113`  
